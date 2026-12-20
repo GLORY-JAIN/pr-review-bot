@@ -7,7 +7,7 @@ bugs/risks, style, missing tests, verdict), and posts it as a review comment.
 Built in phases as a learning project — see [`LEARNING.md`](./LEARNING.md)
 for the concepts behind each phase.
 
-## Status: Phase 2 — webhook + diff fetching
+## Status: Phase 3 — webhook + diff fetching + AI review
 
 What works now:
 
@@ -37,8 +37,40 @@ Phase 2 adds diff fetching:
 - 19 unit tests cover signatures, diff processing, and the API client
   (mocked fetch: pagination, error mapping, rate limits).
 
-Not yet: LLM review (Phase 3), posting comments (Phase 4), database +
-dashboard (Phase 5), deployment (Phase 6).
+Phase 3 adds the AI review:
+
+- The processed diff goes to an LLM via any **OpenAI-compatible** chat
+  completions API (default: Gemini free tier). Provider/model are env
+  vars (`LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`) — switching providers
+  is config, not code.
+- The model must return **structured JSON** (summary, verdict, findings
+  with severity/file/line, missing tests, positives), validated with
+  **Zod** before anything downstream touches it. Invalid output gets
+  exactly one repair retry; a second failure — or a missing API key, or
+  a provider outage — falls back to a deterministic, clearly-labelled
+  heuristic review (debugger/console.log/TODO/`any` detection, large-file
+  and missing-test warnings). The webhook never crashes over the LLM.
+- **Prompt-injection defence:** PR title/body/diff are untrusted input.
+  They are delimited as data, closing tags inside them are defanged, and
+  the system prompt instructs the model to never follow instructions
+  embedded in code or PR text.
+- The validated review is rendered as GitHub-flavoured markdown
+  (`src/lib/format.ts`) ready for Phase 4, and the webhook response/log
+  include verdict, finding counts, and whether the review was AI or
+  fallback. 41 unit tests cover all of it with mocked fetch — no network,
+  no real keys in tests.
+
+Not yet: posting comments (Phase 4), database + dashboard (Phase 5),
+deployment (Phase 6).
+
+### Getting a free Gemini API key
+
+1. Go to [Google AI Studio](https://aistudio.google.com/apikey) and sign in.
+2. **Create API key** (free tier is enough for this project).
+3. Put it in `.env.local` as `LLM_API_KEY=...` — never commit it or paste
+   it into chat. `.env.local` is git-ignored.
+4. Confirm the model name available to your key in AI Studio; if it
+   differs from the default, set `LLM_MODEL` in `.env.local`.
 
 ## Architecture flow
 
@@ -52,7 +84,9 @@ PR opened/updated on GitHub
 │ 3. Parse JSON                                   │
 │ 4. pull_request + opened/synchronize/reopened?  │
 │      yes → fetch PR files → process diff        │
-│            (skip noise, apply budgets) → 202    │
+│            (skip noise, apply budgets)          │
+│          → AI review (Zod-validated, fallback   │
+│            heuristics if LLM unavailable) → 202 │
 │      no → 200 (ignore)                          │
 └─────────────────────────────────────────────────┘
         │  (Phase 3+) LLM review → post comment → store

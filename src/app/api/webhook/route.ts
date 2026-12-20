@@ -1,14 +1,18 @@
 import { verifyGitHubSignature } from "@/lib/webhook";
 import { fetchPullRequestFiles, GitHubApiError } from "@/lib/github";
-import { processDiff } from "@/lib/diff";
+import { processDiff, type ProcessedDiff } from "@/lib/diff";
+import { generateReview } from "@/lib/review";
+import { findingCounts } from "@/lib/format";
 
 /**
  * POST /api/webhook — receives GitHub webhook deliveries.
  *
  * Phase 1: verify the delivery, recognise pull_request events, acknowledge.
  * Phase 2: also fetch the PR's files from the GitHub API and process the
- * diff (skip noise, apply budgets), logging a structured summary. The LLM
- * review (Phase 3) and posting the comment (Phase 4) come later.
+ * diff (skip noise, apply budgets), logging a structured summary.
+ * Phase 3: generate a validated AI review of the diff (with a heuristic
+ * fallback), logging verdict + finding counts. Posting the comment to the
+ * PR is Phase 4 — nothing is written back to GitHub yet.
  *
  * Order matters here:
  *   1. Read the RAW body (signature is computed over exact bytes).
@@ -25,6 +29,7 @@ type PullRequestPayload = {
   pull_request?: {
     number?: number;
     title?: string;
+    body?: string | null;
     head?: { sha?: string };
   };
   repository?: { full_name?: string };
@@ -91,7 +96,38 @@ export async function POST(request: Request) {
     // the learning stays simple; a production system would enqueue a job
     // and return immediately, because webhook senders time out and retry
     // slow endpoints (see LEARNING.md, "Sync vs queue").
-    const diffSummary = await summariseDiff(repository, prNumber);
+    const { summary: diffSummary, diff } = await fetchDiff(repository, prNumber);
+
+    // Phase 3: AI review. generateReview never throws — worst case it
+    // returns a clearly-labelled heuristic fallback.
+    let reviewSummary: ReviewSummary | null = null;
+    if (diff) {
+      const generated = await generateReview(diff, {
+        repository,
+        prNumber,
+        title: payload.pull_request?.title,
+        body: payload.pull_request?.body ?? undefined,
+      });
+      reviewSummary = {
+        verdict: generated.review.verdict,
+        findings: findingCounts(generated),
+        missingTests: generated.review.missingTests.length,
+        source: generated.source,
+        ...(generated.model ? { model: generated.model } : {}),
+        ...(generated.fallbackReason
+          ? { fallbackReason: generated.fallbackReason }
+          : {}),
+      };
+      console.log(
+        JSON.stringify({
+          msg: "webhook: review generated",
+          repository,
+          prNumber,
+          headSha,
+          ...reviewSummary,
+        }),
+      );
+    }
 
     // 202 Accepted: "received and understood, work will happen async".
     // Even if diff fetching failed, the delivery itself was valid — we
@@ -105,6 +141,7 @@ export async function POST(request: Request) {
         repository,
         pullRequest: { number: prNumber, headSha },
         diff: diffSummary,
+        review: reviewSummary,
       },
       { status: 202 },
     );
@@ -114,6 +151,15 @@ export async function POST(request: Request) {
   // with 200 so GitHub doesn't mark the delivery as failed and retry.
   return Response.json({ ok: true, accepted: false, event, action: action ?? null });
 }
+
+type ReviewSummary = {
+  verdict: string;
+  findings: { critical: number; major: number; minor: number; nit: number };
+  missingTests: number;
+  source: "llm" | "fallback";
+  model?: string;
+  fallbackReason?: string;
+};
 
 type DiffSummary =
   | {
@@ -131,21 +177,27 @@ type DiffSummary =
  * log and return. Never throws: a downstream problem (missing token, API
  * error, rate limit) must not fail the webhook delivery itself.
  */
-async function summariseDiff(
+async function fetchDiff(
   repository: string,
   prNumber: number | null,
-): Promise<DiffSummary> {
+): Promise<{ summary: DiffSummary; diff: ProcessedDiff | null }> {
   const token = process.env.GITHUB_TOKEN;
   if (!token) {
     console.warn(
       "webhook: GITHUB_TOKEN is not configured; skipping diff fetch",
     );
-    return { error: "GITHUB_TOKEN not configured; diff not fetched" };
+    return {
+      summary: { error: "GITHUB_TOKEN not configured; diff not fetched" },
+      diff: null,
+    };
   }
 
   const [owner, repo] = repository.split("/");
   if (!owner || !repo || prNumber === null) {
-    return { error: "could not determine repository or PR number" };
+    return {
+      summary: { error: "could not determine repository or PR number" },
+      diff: null,
+    };
   }
 
   try {
@@ -166,12 +218,15 @@ async function summariseDiff(
     );
 
     return {
-      filesReviewed: diff.files.length,
-      filesSkipped: diff.skipped.length,
-      skipped: diff.skipped,
-      totalPatchChars: diff.totalPatchChars,
-      totalAdditions: diff.totalAdditions,
-      totalDeletions: diff.totalDeletions,
+      summary: {
+        filesReviewed: diff.files.length,
+        filesSkipped: diff.skipped.length,
+        skipped: diff.skipped,
+        totalPatchChars: diff.totalPatchChars,
+        totalAdditions: diff.totalAdditions,
+        totalDeletions: diff.totalDeletions,
+      },
+      diff,
     };
   } catch (error) {
     const message =
@@ -181,6 +236,6 @@ async function summariseDiff(
     console.error(
       JSON.stringify({ msg: "webhook: diff fetch failed", repository, prNumber, error: message }),
     );
-    return { error: message };
+    return { summary: { error: message }, diff: null };
   }
 }
