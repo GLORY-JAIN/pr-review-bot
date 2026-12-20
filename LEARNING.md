@@ -105,3 +105,88 @@ love to hear.
    need to succeed?
 3. Why do we read the raw body instead of calling `request.json()` first?
    And why is `===` the wrong way to compare signatures?
+
+---
+
+## Phase 2 — Fetching the PR diff
+
+Phase 1 answered "did GitHub really send this?" Phase 2 answers "what
+actually changed in the PR?" — by calling GitHub's REST API:
+`GET /repos/{owner}/{repo}/pulls/{number}/files`.
+
+### REST pagination
+
+APIs rarely return everything at once. This endpoint returns at most 100
+files per page (`per_page=100` is GitHub's max here), so we loop
+`page=1, 2, 3...` until a page comes back with fewer than 100 items —
+that short page means we've reached the end. We also cap at 10 pages
+(1,000 files): a safety valve so a giant PR can't make us page forever.
+GitHub also sends `Link` headers pointing at the next page; checking page
+size is simpler and just as reliable for this endpoint. Forgetting
+pagination is a classic bug: your bot silently reviews only the first
+page and nobody notices until a big PR arrives.
+
+### Why patches can be missing
+
+Each file entry usually contains a `patch` — the unified diff text
+(`@@ -1 +1 @@`, `-old`, `+new`). But GitHub **omits the patch** for
+binary files (images, fonts, archives — there's no meaningful text diff)
+and for patches that are too large. So `patch` is optional in our type,
+and a missing patch means "skip with a recorded reason", not "crash".
+Designing for fields that are sometimes absent is most of real API work.
+
+### Tokens and least privilege
+
+To read PR files we authenticate with a **fine-grained personal access
+token** in the `Authorization: Bearer ...` header. The principle is
+**least privilege**: the token can do exactly one thing — read pull
+requests on the specific repos we selected — and nothing else. If it
+leaks, the damage is tiny. Compare that with a classic token that can
+delete your repos. We deliberately did *not* request write access yet;
+Phase 4 (posting comments) is when we widen it, on purpose, with eyes
+open. Short expiry + env vars + never in git, same rules as the webhook
+secret.
+
+### Rate limits
+
+GitHub allows 5,000 API requests/hour authenticated, only 60/hour
+unauthenticated. When you exceed it, GitHub returns `403` (or `429`)
+with `x-ratelimit-remaining: 0` and `x-ratelimit-reset` (a Unix
+timestamp for when the window resets). Our client detects this and
+surfaces the reset time instead of a mysterious failure — because "it
+worked in testing, then stopped" is usually a rate limit, and the fix
+(authenticate, cache, back off) depends on knowing that. Note a plain
+`403` can also mean "no permission", which is why we check the headers
+instead of guessing from the status code alone.
+
+### Character budgets = cost control (preview)
+
+Phase 3 sends the diff to an LLM, and LLMs charge per token
+(roughly 4 characters ≈ 1 token). An unfiltered PR — lockfile churn,
+generated bundles, a 5,000-line file — could cost real money and bury
+the interesting changes in noise. So `processDiff` enforces budgets:
+skip lockfiles/generated/minified/binary files entirely, cap each file
+at 8k chars and the whole PR at 60k, and mark truncations visibly so the
+review can be honest about what it saw. Every skip records its reason.
+"We budget the diff before the LLM sees it" is a sentence that tells an
+interviewer you think about cost and signal, not just happy paths.
+
+### Sync vs queue
+
+Right now the webhook handler fetches the diff **inline** before
+responding. That's fine for learning, but real systems don't: webhook
+senders time out after a few seconds and retry, so slow handlers cause
+duplicate deliveries and cascading retries. Production design: verify →
+enqueue a job → return `202` immediately → a background worker fetches,
+reviews, and posts, with its own retries. (That's what the `202
+Accepted` status has been promising all along.) We'll feel this
+properly in Phase 4/5.
+
+### Explain-back questions (answer these before Phase 3)
+
+1. A PR touches 250 files. How many API requests does our client make,
+   and how does it know when to stop? What if the PR touches 5,000 files?
+2. A file in the response has no `patch`. Give two reasons that can
+   happen, and explain what our code does about it.
+3. Our token can only read pull requests on one repo. Why is that a
+   feature, not a limitation — and what exactly changes in Phase 4?

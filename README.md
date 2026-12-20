@@ -7,7 +7,7 @@ bugs/risks, style, missing tests, verdict), and posts it as a review comment.
 Built in phases as a learning project — see [`LEARNING.md`](./LEARNING.md)
 for the concepts behind each phase.
 
-## Status: Phase 1 — webhook + signature verification
+## Status: Phase 2 — webhook + diff fetching
 
 What works now:
 
@@ -22,8 +22,23 @@ What works now:
 - Unit tests cover valid, invalid, missing, malformed, and tampered
   signatures (`npm test`).
 
-Not yet: diff fetching (Phase 2), LLM review (Phase 3), posting comments
-(Phase 4), database + dashboard (Phase 5), deployment (Phase 6).
+Phase 2 adds diff fetching:
+
+- On an accepted `pull_request` event, the bot calls
+  `GET /repos/{owner}/{repo}/pulls/{number}/files` (paginated,
+  `per_page=100`, capped at 10 pages) using `GITHUB_TOKEN`.
+- The diff is processed before any LLM sees it: lockfiles, generated
+  output, minified assets, and binary files are skipped **with recorded
+  reasons**; per-file (8k chars) and total (60k chars) budgets truncate
+  oversized patches with a visible marker.
+- Rate limits, 401/403/404, and timeouts are mapped to clear errors. A
+  missing token or API failure never fails the webhook — the delivery is
+  still acknowledged with `202` and the problem is logged.
+- 19 unit tests cover signatures, diff processing, and the API client
+  (mocked fetch: pagination, error mapping, rate limits).
+
+Not yet: LLM review (Phase 3), posting comments (Phase 4), database +
+dashboard (Phase 5), deployment (Phase 6).
 
 ## Architecture flow
 
@@ -36,9 +51,11 @@ PR opened/updated on GitHub
 │ 2. Verify HMAC signature ── invalid → 401       │
 │ 3. Parse JSON                                   │
 │ 4. pull_request + opened/synchronize/reopened?  │
-│      yes → log + 202      no → 200 (ignore)     │
+│      yes → fetch PR files → process diff        │
+│            (skip noise, apply budgets) → 202    │
+│      no → 200 (ignore)                          │
 └─────────────────────────────────────────────────┘
-        │  (Phase 2+) fetch diff → LLM review → post comment → store
+        │  (Phase 3+) LLM review → post comment → store
 ```
 
 ## Run locally
@@ -52,6 +69,19 @@ npm run dev                  # http://localhost:3000
 Generate a strong secret with `openssl rand -hex 32`. The same value goes
 into the webhook settings on GitHub (repo → Settings → Webhooks) when the
 bot is deployed. `.env.local` is git-ignored — never commit real secrets.
+
+### Creating the GitHub token (least privilege)
+
+1. GitHub → Settings → Developer settings → **Fine-grained tokens** →
+   Generate new token.
+2. Repository access: **Only select repositories** → the repo(s) the bot
+   reviews.
+3. Permissions → Repository permissions → **Pull requests: Read-only**.
+   (Metadata: Read-only is added automatically.) Nothing else — Phase 2
+   only reads. Posting comments in Phase 4 will need write access, and
+   we'll widen the token then, deliberately.
+4. Set a short expiry (30–90 days) and put the token in `.env.local` as
+   `GITHUB_TOKEN`. Never commit it.
 
 ## Test it
 
