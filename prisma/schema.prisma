@@ -1,0 +1,63 @@
+// Phase 5: review history.
+//
+// Why a database when Phase 4's comment marker already prevents duplicate
+// comments? The marker answers "did we comment on this commit?" — it cannot
+// answer "show me every review last month", "which repos get the most
+// critical findings?", or "skip the LLM call, we already reviewed this
+// SHA". History, stats, and a stronger idempotency check need storage.
+//
+// The unique constraint below is the important line: one review per
+// (repo, PR, head SHA). The database itself — not application code that
+// can race with itself — guarantees we never store (or pay for) the same
+// review twice. See LEARNING.md Phase 5.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Which PR, at which commit. Together these are the idempotency key.
+  repoOwner String
+  repoName  String
+  prNumber  Int
+  prTitle   String
+  headSha   String
+
+  // The validated review (Phase 3 schema). Findings/missingTests/positives
+  // are stored as JSON: they are always read back whole for display, never
+  // queried field-by-field, so separate tables would be ceremony. Counts
+  // are denormalised into columns because the dashboard aggregates them.
+  summary      String
+  verdict      String // approve | comment | request_changes
+  source       String // llm | fallback
+  model        String?
+  findings     Json
+  missingTests Json
+  positives    Json
+
+  criticalCount Int @default(0)
+  majorCount    Int @default(0)
+  minorCount    Int @default(0)
+  nitCount      Int @default(0)
+
+  // What Phase 4 did on GitHub, recorded so the dashboard can link out.
+  commentAction String // created | updated | skipped | failed
+  commentUrl    String?
+
+  // DB-level idempotency: the same commit of the same PR can only ever
+  // have one review row. saveReview() upserts on this key.
+  @@unique([repoOwner, repoName, prNumber, headSha])
+  // Dashboard reads: newest first, optionally filtered by repo/verdict.
+  @@index([createdAt(sort: Desc)])
+  @@index([repoOwner, repoName, createdAt(sort: Desc)])
+  @@index([verdict, createdAt(sort: Desc)])
+}

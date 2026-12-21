@@ -7,7 +7,7 @@ bugs/risks, style, missing tests, verdict), and posts it as a review comment.
 Built in phases as a learning project — see [`LEARNING.md`](./LEARNING.md)
 for the concepts behind each phase.
 
-## Status: Phase 4 — webhook + diff + AI review + idempotent PR comment
+## Status: Phase 5 — webhook + diff + AI review + idempotent comment + database & dashboard
 
 What works now:
 
@@ -78,7 +78,45 @@ Phase 4 posts the review to the PR, idempotently:
   marker/decision logic, and the comment endpoints (mocked fetch — no
   network, no real keys in tests).
 
-Not yet: database + dashboard (Phase 5), deployment (Phase 6).
+Phase 5 adds persistence and a dashboard:
+
+- Every review is stored in **Postgres via Prisma** (`prisma/schema.prisma`),
+  with a **unique constraint on (repo, PR, head SHA)** — the database-level
+  idempotency key. The webhook checks the DB *before* fetching the diff or
+  calling the LLM, so a redelivered webhook for an already-reviewed commit
+  costs nothing (fixing Phase 4's known inefficiency). If posting failed
+  last time, the stored review is re-posted without a second LLM call.
+  The Phase 4 comment marker remains the posting guard.
+- The home page is now a **dashboard** (server components): stats cards
+  (total, verdicts, critical findings, AI vs fallback), recent reviews,
+  and a detail page per review at `/reviews/[id]`.
+- **Graceful without a database:** with no `DATABASE_URL`, reviews simply
+  aren't persisted and the dashboard shows clearly-labelled **demo data**
+  with a banner. With a database and zero reviews it shows an honest
+  empty state. Demo data is never passed off as real usage.
+- 80 unit tests, including mapping/stats/demo-shape/idempotency-decision
+  tests and repository tests with a fake client — no live DB needed.
+
+Not yet: deployment (Phase 6).
+
+### Going live with a database (free tier, ~5 minutes)
+
+1. Create a free Postgres: [Neon](https://neon.tech) (New Project →
+   copy the connection string from **Connect**) or
+   [Supabase](https://supabase.com) (Project Settings → Database →
+   Connection string → URI). Prefer the **pooled** connection string
+   for serverless deploys.
+2. Put it in `.env.local` (and later your deployment's env settings) as
+   `DATABASE_URL=postgresql://...` — it contains a password, so never
+   commit it or share it in chat.
+3. Create the table and (optionally) seed labelled demo rows:
+   ```bash
+   npm run db:generate   # generate the Prisma client (also runs on install)
+   npm run db:migrate    # apply prisma/migrations to your database
+   npm run db:seed       # optional: demo rows, recognisable by "(demo)"
+   ```
+4. Restart/redeploy. The demo banner disappears and real reviews
+   accumulate as PRs are reviewed.
 
 ### Getting a free Gemini API key
 
@@ -100,7 +138,8 @@ PR opened/updated on GitHub
 │ 2. Verify HMAC signature ── invalid → 401       │
 │ 3. Parse JSON                                   │
 │ 4. pull_request + opened/synchronize/reopened?  │
-│      yes → fetch PR files → process diff        │
+│      yes → DB lookup by head SHA (Phase 5) →    │
+│            duplicate? skip. Else fetch PR files │
 │            (skip noise, apply budgets)          │
 │          → AI review (Zod-validated, fallback   │
 │            heuristics if LLM unavailable)      │
@@ -108,7 +147,10 @@ PR opened/updated on GitHub
 │            create / update / skip → 202         │
 │      no → 200 (ignore)                          │
 └─────────────────────────────────────────────────┘
-        │  (Phase 5+) store review → dashboard
+        │  Phase 5: DB check first (skip duplicates
+        │  before diff/LLM), store review after posting
+        ▼
+   Dashboard  /  (stats + recent reviews)  /reviews/[id]
 ```
 
 ## Run locally

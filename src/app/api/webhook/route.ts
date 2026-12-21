@@ -14,6 +14,13 @@ import {
   decideCommentAction,
   isPostablePullRequest,
 } from "@/lib/comment";
+import {
+  decideExistingReview,
+  findExistingReview,
+  saveReview,
+  viewToGenerated,
+  type ReviewView,
+} from "@/lib/reviews-repo";
 
 /**
  * POST /api/webhook — receives GitHub webhook deliveries.
@@ -26,6 +33,10 @@ import {
  * Phase 4: post the review as ONE living comment on the PR, idempotently
  * — a hidden marker keyed by head SHA means duplicate webhook deliveries
  * skip, and new commits update the same comment instead of spamming.
+ * Phase 5: persist every review to Postgres (when DATABASE_URL is set)
+ * and check the DB BEFORE fetching the diff / calling the LLM, so a
+ * redelivered webhook for an already-reviewed commit costs nothing.
+ * The Phase 4 marker remains the posting guard.
  *
  * Order matters here:
  *   1. Read the RAW body (signature is computed over exact bytes).
@@ -107,17 +118,72 @@ export async function POST(request: Request) {
       }),
     );
 
+    // Phase 5: DB idempotency check first — before the diff fetch and
+    // the LLM call, the two expensive steps. Without DATABASE_URL this
+    // returns null and behaviour is exactly Phase 4.
+    const [repoOwner, repoName] = repository.split("/");
+    const identity =
+      repoOwner && repoName && prNumber !== null && headSha
+        ? { repoOwner, repoName, prNumber, headSha }
+        : null;
+    const existing = identity ? await findExistingReview(identity) : null;
+    const existingDecision = decideExistingReview(existing);
+
+    if (existingDecision.action === "skip-duplicate") {
+      const stored = existingDecision.existing;
+      console.log(
+        JSON.stringify({
+          msg: "webhook: duplicate delivery; review already stored, skipping",
+          repository,
+          prNumber,
+          headSha,
+        }),
+      );
+      return Response.json(
+        {
+          ok: true,
+          accepted: true,
+          duplicate: true,
+          event,
+          action,
+          repository,
+          pullRequest: { number: prNumber, headSha },
+          diff: null,
+          review: reviewSummaryFromView(stored),
+          comment: {
+            action: "skipped",
+            reason: "already reviewed this commit (stored review)",
+            ...(stored.commentUrl ? { url: stored.commentUrl } : {}),
+          },
+          persisted: { saved: true, id: stored.id },
+        },
+        { status: 202 },
+      );
+    }
+
     // Phase 2: fetch + process the diff. Note this runs inline for now so
     // the learning stays simple; a production system would enqueue a job
     // and return immediately, because webhook senders time out and retry
     // slow endpoints (see LEARNING.md, "Sync vs queue").
-    const { summary: diffSummary, diff } = await fetchDiff(repository, prNumber);
+    // A stored review whose comment posting failed last time is re-posted
+    // from the database — no diff fetch, no second LLM bill.
+    const repostStored =
+      existingDecision.action === "repost-stored"
+        ? existingDecision.existing
+        : null;
+
+    const { summary: diffSummary, diff } = repostStored
+      ? { summary: { error: "diff not fetched; re-posting stored review" } as DiffSummary, diff: null }
+      : await fetchDiff(repository, prNumber);
 
     // Phase 3: AI review. generateReview never throws — worst case it
     // returns a clearly-labelled heuristic fallback.
     let reviewSummary: ReviewSummary | null = null;
     let generatedReview: GeneratedReview | null = null;
-    if (diff) {
+    if (repostStored) {
+      generatedReview = viewToGenerated(repostStored);
+      reviewSummary = reviewSummaryFromView(repostStored);
+    } else if (diff) {
       const generated = await generateReview(diff, {
         repository,
         prNumber,
@@ -167,6 +233,20 @@ export async function POST(request: Request) {
       }),
     );
 
+    // Phase 5: persist the review + what posting did. saveReview never
+    // throws and no-ops without DATABASE_URL.
+    let persisted: { saved: boolean; id?: string } = { saved: false };
+    if (identity && generatedReview) {
+      const saved = await saveReview({
+        ...identity,
+        prTitle: payload.pull_request?.title ?? "(no title)",
+        generated: generatedReview,
+        commentAction: commentSummary.action,
+        commentUrl: commentSummary.url ?? null,
+      });
+      persisted = saved ? { saved: true, id: saved.id } : { saved: false };
+    }
+
     // 202 Accepted: "received and understood, work will happen async".
     // Even if diff fetching failed, the delivery itself was valid — we
     // acknowledge it rather than making GitHub retry a config problem.
@@ -181,6 +261,7 @@ export async function POST(request: Request) {
         diff: diffSummary,
         review: reviewSummary,
         comment: commentSummary,
+        persisted,
       },
       { status: 202 },
     );
@@ -189,6 +270,16 @@ export async function POST(request: Request) {
   // Everything else (ping, closed, labelled, other event types): acknowledge
   // with 200 so GitHub doesn't mark the delivery as failed and retry.
   return Response.json({ ok: true, accepted: false, event, action: action ?? null });
+}
+
+function reviewSummaryFromView(view: ReviewView): ReviewSummary {
+  return {
+    verdict: view.verdict,
+    findings: view.counts,
+    missingTests: view.missingTests.length,
+    source: view.source,
+    ...(view.model ? { model: view.model } : {}),
+  };
 }
 
 type ReviewSummary = {

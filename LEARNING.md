@@ -404,3 +404,105 @@ your own repos. Compare that with HireX's committed `.env`.
    SHA into their own comment before the bot runs. What happens, why
    is it a problem, and how does recording comment IDs in a database
    fix it?
+
+---
+
+## Phase 5: database + dashboard
+
+### Why a database when the marker already prevents duplicates?
+
+Phase 4's hidden comment marker answers exactly one question: *"did we
+already comment on this commit?"* It cannot answer:
+
+- "Show me every review this month" (history — update-in-place erases it)
+- "Which verdicts/findings are most common?" (stats)
+- "Skip the LLM call, we already reviewed this SHA" (the marker check
+  happens *after* review generation, because posting is the last step —
+  Phase 4's known inefficiency)
+- "Did posting fail last time? Re-post without paying the LLM again"
+
+Storage turns the bot from a stateless reactor into a system with
+memory. The marker stays as the posting guard (it also protects against
+a wiped database); the DB becomes the source of truth for history.
+
+### Unique constraints as idempotency
+
+Application code that checks-then-inserts has a race: two duplicate
+webhooks arriving simultaneously can both pass the check and both
+insert. A database **unique constraint** on
+`(repoOwner, repoName, prNumber, headSha)` cannot race — Postgres
+itself rejects the second row. Combined with **upsert** ("insert, or
+update if the key exists"), redeliveries converge on one row no matter
+how many times they arrive. Rule of thumb: *invariants that must always
+hold belong in the database, not in if-statements.*
+
+### Upserts, and why not plain inserts
+
+`saveReview` upserts because the same review can legitimately be saved
+twice with newer information — e.g. first attempt stored
+`commentAction: "failed"`, the re-post succeeds and updates the same
+row to `"created"` with the comment URL. One row per commit, always
+reflecting the latest state.
+
+### The Prisma client singleton
+
+In dev, Next.js hot-reloads modules constantly. A module-scope
+`new PrismaClient()` would create a new connection pool per reload
+until Postgres runs out of connections ("too many clients"). Caching
+the client on `globalThis` — which survives reloads — is the standard
+fix (`src/lib/db.ts`). In production there's one process, so the cache
+is simply harmless.
+
+### Server components data fetching
+
+The dashboard pages are **server components**: they call
+`getDashboardData()` directly — no API route, no client fetch, no
+loading spinner state to manage, and DB credentials never reach the
+browser. This Next.js version prerenders a static shell and streams
+request-time data behind `<Suspense>`; `connection()` marks where
+prerendering stops and per-request work begins. That's why the build
+succeeds with no `DATABASE_URL`: the shell is static, the data is not
+baked in.
+
+### Graceful degradation and demo-mode honesty
+
+No `DATABASE_URL` → reviews aren't persisted, the webhook behaves
+exactly as Phase 4, and the dashboard shows **labelled demo data** with
+a banner. With a database and zero reviews → an honest empty state.
+The distinction matters: demo data demonstrates the product; passing it
+off as real usage would be lying to whoever opens the link — including
+recruiters. Same principle as HireX's "(Demo)" companies and the
+fallback review's footer. *Degrade visibly, never silently fake it.*
+
+The repository layer (`src/lib/reviews-repo.ts`) enforces this in one
+place: every function returns empty/null instead of throwing when the
+DB is absent or errors, and the pure mapping functions
+(`toReviewRow`, `rowToView`, `computeStats`, `decideExistingReview`)
+are unit-tested with a fake client — no live Postgres in tests.
+
+### Indexes
+
+The unique constraint doubles as an index for the idempotency lookup.
+Three more indexes match the dashboard's actual queries: newest-first,
+per-repo newest-first, per-verdict newest-first. Indexes aren't free
+(they slow writes slightly and take space), so each one here is tied to
+a real query rather than added "just in case".
+
+### JSON columns vs separate tables
+
+Findings/missingTests/positives are JSON columns because they're always
+read back whole for display and never queried field-by-field. Finding
+*counts* are denormalised into integer columns because stats aggregate
+them. Modelling rule: normalise what you query, blob what you display.
+
+### Explain-back questions (answer these before Phase 6)
+
+1. Two identical webhooks arrive at the same instant. Walk through what
+   happens with (a) only application-level check-then-insert, and
+   (b) the unique constraint + upsert. Where exactly does (a) break?
+2. The database is wiped but PR comments still exist. Which protections
+   still work, which are lost, and what does the bot do on the next
+   redelivery for an already-reviewed commit?
+3. A recruiter opens your deployed dashboard before you've connected a
+   database. What do they see, why is that the honest design, and what
+   changes the moment `DATABASE_URL` is set?
