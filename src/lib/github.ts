@@ -1,13 +1,15 @@
 import type { PullRequestFile } from "./diff";
 
 /**
- * A small typed GitHub REST client — just the one endpoint Phase 2 needs.
+ * A small typed GitHub REST client — the handful of endpoints the bot
+ * needs: read PR files (Phase 2), list/create/update PR comments
+ * (Phase 4).
  *
- * Why not the official SDK (Octokit)? For one endpoint, plain `fetch`
+ * Why not the official SDK (Octokit)? For a few endpoints, plain `fetch`
  * keeps the moving parts visible: headers, pagination, status codes,
  * rate-limit headers. Those are exactly the concepts worth learning, and
- * an SDK would hide them. If the bot grows to many endpoints (Phase 4+
- * posting comments, Phase 5+ GitHub App auth), Octokit becomes worth it.
+ * an SDK would hide them. If the bot grows to many endpoints (Phase 5+
+ * GitHub App auth), Octokit becomes worth it.
  */
 
 export class GitHubApiError extends Error {
@@ -28,93 +30,175 @@ export class GitHubApiError extends Error {
   }
 }
 
-export type FetchPullRequestFilesOptions = {
-  owner: string;
-  repo: string;
-  pullNumber: number;
-  /** Fine-grained PAT. Optional: public repos work unauthenticated,
-   *  but with a much lower rate limit (60/hr vs 5,000/hr). */
+const PER_PAGE = 100; // GitHub's maximum page size for these endpoints.
+
+type ClientOptions = {
+  /** Fine-grained PAT. Phase 2 only read, so "Pull requests: Read-only"
+   *  sufficed; Phase 4 posting comments needs "Pull requests: Read and
+   *  write" (see .env.example). Optional for reads on public repos, but
+   *  with a much lower rate limit (60/hr vs 5,000/hr); writes always
+   *  require a token. */
   token?: string;
-  /** Safety cap so a giant PR can't page forever. 10 pages × 100 = 1,000 files. */
-  maxPages?: number;
   timeoutMs?: number;
   /** Injectable for tests; defaults to global fetch. */
   fetchFn?: typeof fetch;
   baseUrl?: string;
 };
 
-const PER_PAGE = 100; // GitHub's maximum page size for this endpoint.
-
-export async function fetchPullRequestFiles(
-  options: FetchPullRequestFilesOptions,
-): Promise<PullRequestFile[]> {
-  const {
-    owner,
-    repo,
-    pullNumber,
-    token,
-    maxPages = 10,
-    timeoutMs = 10_000,
-    fetchFn = fetch,
-    baseUrl = "https://api.github.com",
-  } = options;
-
+function buildHeaders(token?: string, hasBody = false): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
     // GitHub rejects API requests without a User-Agent.
     "User-Agent": "pr-review-bot",
   };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (hasBody) headers["Content-Type"] = "application/json";
+  return headers;
+}
+
+/** One API request with shared auth, timeout, and error mapping. */
+async function apiRequest(
+  url: string,
+  options: ClientOptions & { method?: string; body?: unknown },
+): Promise<unknown> {
+  const { token, timeoutMs = 10_000, fetchFn = fetch, method = "GET", body } = options;
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method,
+      headers: buildHeaders(token, body !== undefined),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const timedOut =
+      error instanceof Error &&
+      (error.name === "TimeoutError" || error.name === "AbortError");
+    throw new GitHubApiError(
+      timedOut
+        ? `GitHub API request timed out after ${timeoutMs}ms`
+        : `GitHub API request failed: ${error instanceof Error ? error.message : "network error"}`,
+      { status: 0 },
+    );
   }
+  if (!response.ok) throw await toApiError(response);
+  return response.json() as Promise<unknown>;
+}
 
-  const files: PullRequestFile[] = [];
-
+/**
+ * Fetch every page of a list endpoint. A short page means we've reached
+ * the end. (GitHub also sends Link headers for pagination; page size is
+ * simpler and reliable here.) `maxPages` caps runaway pagination.
+ */
+async function fetchAllPages<T>(
+  basePath: string,
+  options: ClientOptions & { maxPages?: number },
+): Promise<T[]> {
+  const { maxPages = 10, baseUrl = "https://api.github.com" } = options;
+  const items: T[] = [];
   for (let page = 1; page <= maxPages; page++) {
-    const url =
-      `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
-      `/pulls/${pullNumber}/files?per_page=${PER_PAGE}&page=${page}`;
-
-    let response: Response;
-    try {
-      response = await fetchFn(url, {
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      const timedOut =
-        error instanceof Error &&
-        (error.name === "TimeoutError" || error.name === "AbortError");
-      throw new GitHubApiError(
-        timedOut
-          ? `GitHub API request timed out after ${timeoutMs}ms`
-          : `GitHub API request failed: ${error instanceof Error ? error.message : "network error"}`,
-        { status: 0 },
-      );
-    }
-
-    if (!response.ok) {
-      throw await toApiError(response);
-    }
-
-    const batch = (await response.json()) as unknown;
+    const separator = basePath.includes("?") ? "&" : "?";
+    const batch = await apiRequest(
+      `${baseUrl}${basePath}${separator}per_page=${PER_PAGE}&page=${page}`,
+      options,
+    );
     if (!Array.isArray(batch)) {
       throw new GitHubApiError("GitHub API returned an unexpected response shape", {
-        status: response.status,
+        status: 200,
       });
     }
-
-    files.push(...(batch as PullRequestFile[]));
-
-    // A short page means we've reached the end. (GitHub also sends Link
-    // headers for pagination; page size is simpler and reliable here.)
-    if (batch.length < PER_PAGE) {
-      break;
-    }
+    items.push(...(batch as T[]));
+    if (batch.length < PER_PAGE) break;
   }
+  return items;
+}
 
-  return files;
+export type FetchPullRequestFilesOptions = ClientOptions & {
+  owner: string;
+  repo: string;
+  pullNumber: number;
+  /** Safety cap so a giant PR can't page forever. 10 pages × 100 = 1,000 files. */
+  maxPages?: number;
+};
+
+export async function fetchPullRequestFiles(
+  options: FetchPullRequestFilesOptions,
+): Promise<PullRequestFile[]> {
+  const { owner, repo, pullNumber } = options;
+  return fetchAllPages<PullRequestFile>(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${pullNumber}/files`,
+    options,
+  );
+}
+
+// --- PR comments (Phase 4) -------------------------------------------------
+//
+// Pull request conversation comments are "issue comments" in the REST
+// API (a PR is an issue with code attached). That is why the endpoints
+// say /issues/, not /pulls/ — a classic GitHub API gotcha.
+
+export type IssueComment = {
+  id: number;
+  body: string;
+  html_url: string;
+  user?: { login: string } | null;
+};
+
+export type ListIssueCommentsOptions = ClientOptions & {
+  owner: string;
+  repo: string;
+  /** PR number (issue comments are addressed by issue/PR number). */
+  issueNumber: number;
+  maxPages?: number;
+};
+
+export async function listIssueComments(
+  options: ListIssueCommentsOptions,
+): Promise<IssueComment[]> {
+  const { owner, repo, issueNumber } = options;
+  return fetchAllPages<IssueComment>(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
+    options,
+  );
+}
+
+export type CreateIssueCommentOptions = ClientOptions & {
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  body: string;
+};
+
+export async function createIssueComment(
+  options: CreateIssueCommentOptions,
+): Promise<IssueComment> {
+  const { owner, repo, issueNumber, body, baseUrl = "https://api.github.com" } = options;
+  const result = await apiRequest(
+    `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`,
+    { ...options, method: "POST", body: { body } },
+  );
+  return result as IssueComment;
+}
+
+export type UpdateIssueCommentOptions = ClientOptions & {
+  owner: string;
+  repo: string;
+  commentId: number;
+  body: string;
+};
+
+export async function updateIssueComment(
+  options: UpdateIssueCommentOptions,
+): Promise<IssueComment> {
+  const { owner, repo, commentId, body, baseUrl = "https://api.github.com" } = options;
+  // Note the path: updating addresses the comment directly, without the
+  // issue number — /issues/comments/{id}, not /issues/{n}/comments/{id}.
+  const result = await apiRequest(
+    `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments/${commentId}`,
+    { ...options, method: "PATCH", body: { body } },
+  );
+  return result as IssueComment;
 }
 
 async function toApiError(response: Response): Promise<GitHubApiError> {
@@ -148,7 +232,7 @@ async function toApiError(response: Response): Promise<GitHubApiError> {
 
   const hints: Record<number, string> = {
     401: "bad or expired GITHUB_TOKEN",
-    403: "token lacks permission for this repository",
+    403: "token lacks permission for this repository (posting needs Pull requests: Read and write)",
     404: "repository or pull request not found (or token cannot see it)",
   };
   const hint = hints[response.status];

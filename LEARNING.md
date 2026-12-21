@@ -300,3 +300,107 @@ by head SHA) matters.
 3. Our fallback review is "worse" than the AI review. Why is shipping it
    still the right engineering choice? Name two failure modes it covers
    and one it doesn't.
+
+## Phase 4 — Posting the review, idempotently
+
+### At-least-once delivery: webhooks WILL arrive twice
+
+GitHub does not promise exactly-once webhook delivery. It promises
+*at-least-once*: if our endpoint is slow (an LLM call takes seconds!),
+times out, or returns an error, GitHub retries — and a human can click
+"Redeliver" in the webhook settings at any time. The same
+`pull_request` event, same head SHA, arriving twice is not an edge case;
+it is normal operation.
+
+An operation is **idempotent** if doing it twice has the same effect as
+doing it once. Reading is naturally idempotent. Posting a comment is
+not — naive code posts a duplicate review per delivery and spams the PR.
+Almost every real webhook consumer (payments, CI, bots) has to solve
+exactly this problem, which is why interviewers probe it.
+
+### The marker pattern: state hidden in the artefact
+
+We have no database yet (Phase 5), so where does the bot remember "I
+already reviewed commit abc123"? In the comment itself — a hidden HTML
+comment at the top of the body:
+
+    <!-- pr-review-bot:GLORY-JAIN/pr-review-bot#12@abc123... -->
+
+HTML comments are invisible in rendered markdown but present in the raw
+body the API returns. Before posting, the bot lists the PR's comments,
+parses markers, and decides (`src/lib/comment.ts`, pure and tested):
+
+- **Same head SHA** → this exact commit was already reviewed; skip.
+  This is the duplicate-delivery case.
+- **Older head SHA** → new commits were pushed; update that comment in
+  place with the fresh review.
+- **No marker** → first review; create the comment.
+
+The head SHA is the right idempotency key because it identifies the
+*code*, not the delivery. Delivery IDs differ per retry; the commit
+doesn't. New code = new SHA = legitimately new review.
+
+Honest limitation: anyone who can comment could paste a fake marker for
+this PR and trick the bot into skipping or overwriting. Phase 5's
+database — recording the comment IDs *we* created — closes that hole.
+Naming a limitation and its fix is worth more in an interview than
+pretending it doesn't exist.
+
+### Update-in-place vs append: one living comment
+
+The alternative design posts a brand-new comment on every push. That
+preserves history, but a PR with ten pushes gets ten bot comments
+burying the human conversation — and reviewers stop reading any of
+them. Update-in-place keeps **one living review** that always describes
+the current head commit, with an "Updated for commit …" footer.
+
+The trade-off is real: history is lost. You can't see what the bot said
+about the previous commit, or whether its complaint got fixed. That is
+precisely what Phase 5's database restores — every run recorded
+server-side, one comment on the PR. Display state and audit history are
+different jobs; Phase 4 optimises the display, Phase 5 adds the audit.
+
+One inefficiency to spot: we currently generate the review *before*
+checking the marker, so a duplicate delivery still pays for an LLM call
+before skipping the post. Checking the marker first would save that
+cost. It's a deliberate Phase 4 simplification — can you see what extra
+plumbing the optimisation needs in the webhook route?
+
+### GitHub comment limits and other safety rails
+
+- Comment bodies cap at **65,536 characters**; exceeding it is an API
+  error, not a truncation. We cap at 65,000 with a visible "truncated"
+  note, and put the marker *first* so truncation can never eat it.
+- PR conversation comments are **issue comments** in the REST API
+  (`/issues/{number}/comments`) because a PR is an issue with code
+  attached. Updating one addresses it directly:
+  `PATCH /issues/comments/{id}` — no PR number in the path.
+- Never post on closed/merged PRs: the event said "opened", but the PR
+  can close while our slow handler is still reviewing.
+- Posting failure (missing token, 403, rate limit) still returns `202`
+  with `comment.action: "failed"` and the reason. The delivery was
+  valid; making GitHub retry a permissions problem helps nobody.
+
+### Least privilege, widened deliberately
+
+Phase 2's token was **Pull requests: Read-only** — it physically could
+not comment. Phase 4 needs **Read and write**, and only that: selected
+repos only, no Contents (can't push code), no Actions, no admin. The
+principle is that permissions should grow one deliberate step at a
+time, each tied to a feature that needs it — never "just give it admin
+so it works". If this token leaks, the blast radius is PR comments on
+your own repos. Compare that with HireX's committed `.env`.
+
+### Explain-back questions (answer these before Phase 5)
+
+1. GitHub redelivers the exact same webhook an hour later. Trace the
+   request through the bot: what does it fetch, what does it decide,
+   and what (if anything) changes on the PR? Which single value makes
+   the decision correct, and why isn't the delivery ID that value?
+2. A teammate argues for appending a new comment per push "for the
+   history". Make the case for update-in-place, concede what's lost,
+   and explain how Phase 5 gets the history back without the spam.
+3. Someone pastes a fake `pr-review-bot` marker with the current head
+   SHA into their own comment before the bot runs. What happens, why
+   is it a problem, and how does recording comment IDs in a database
+   fix it?

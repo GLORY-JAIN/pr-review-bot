@@ -7,7 +7,7 @@ bugs/risks, style, missing tests, verdict), and posts it as a review comment.
 Built in phases as a learning project — see [`LEARNING.md`](./LEARNING.md)
 for the concepts behind each phase.
 
-## Status: Phase 3 — webhook + diff fetching + AI review
+## Status: Phase 4 — webhook + diff + AI review + idempotent PR comment
 
 What works now:
 
@@ -55,13 +55,30 @@ Phase 3 adds the AI review:
   the system prompt instructs the model to never follow instructions
   embedded in code or PR text.
 - The validated review is rendered as GitHub-flavoured markdown
-  (`src/lib/format.ts`) ready for Phase 4, and the webhook response/log
-  include verdict, finding counts, and whether the review was AI or
-  fallback. 41 unit tests cover all of it with mocked fetch — no network,
-  no real keys in tests.
+  (`src/lib/format.ts`), and the webhook response/log include verdict,
+  finding counts, and whether the review was AI or fallback.
 
-Not yet: posting comments (Phase 4), database + dashboard (Phase 5),
-deployment (Phase 6).
+Phase 4 posts the review to the PR, idempotently:
+
+- The review is posted as **one living comment** per PR. A hidden HTML
+  marker in the comment body (`<!-- pr-review-bot:owner/repo#12@<sha> -->`)
+  records which commit was reviewed. Before posting, the bot lists the
+  PR's comments and decides: same head SHA → **skip** (duplicate webhook
+  delivery), older SHA → **update** that comment in place (new commits),
+  no marker → **create**. GitHub delivers webhooks at-least-once, so
+  without this, redeliveries would spam duplicate reviews.
+- Safety rails: never posts on closed/merged PRs, caps the body under
+  GitHub's 65,536-char comment limit (marker survives truncation), and a
+  missing token / failed post still returns `202` with
+  `comment: {action: "failed", reason}` in the response and log.
+- `GITHUB_TOKEN` now needs **Pull requests: Read and write** (was
+  read-only in Phase 2/3) — widened deliberately, still only for the
+  selected repos, nothing else.
+- 61 unit tests cover signatures, diff processing, the AI review, the
+  marker/decision logic, and the comment endpoints (mocked fetch — no
+  network, no real keys in tests).
+
+Not yet: database + dashboard (Phase 5), deployment (Phase 6).
 
 ### Getting a free Gemini API key
 
@@ -86,10 +103,12 @@ PR opened/updated on GitHub
 │      yes → fetch PR files → process diff        │
 │            (skip noise, apply budgets)          │
 │          → AI review (Zod-validated, fallback   │
-│            heuristics if LLM unavailable) → 202 │
+│            heuristics if LLM unavailable)      │
+│          → list PR comments → marker check →    │
+│            create / update / skip → 202         │
 │      no → 200 (ignore)                          │
 └─────────────────────────────────────────────────┘
-        │  (Phase 3+) LLM review → post comment → store
+        │  (Phase 5+) store review → dashboard
 ```
 
 ## Run locally
@@ -110,10 +129,12 @@ bot is deployed. `.env.local` is git-ignored — never commit real secrets.
    Generate new token.
 2. Repository access: **Only select repositories** → the repo(s) the bot
    reviews.
-3. Permissions → Repository permissions → **Pull requests: Read-only**.
-   (Metadata: Read-only is added automatically.) Nothing else — Phase 2
-   only reads. Posting comments in Phase 4 will need write access, and
-   we'll widen the token then, deliberately.
+3. Permissions → Repository permissions → **Pull requests: Read and
+   write**. (Metadata: Read-only is added automatically.) Read-only was
+   enough for Phases 2–3; Phase 4 posts the review comment, so the token
+   was widened deliberately — and only that far. No Contents, Actions,
+   or admin permissions: if this token ever leaks, the worst it can do
+   is comment on PRs in the selected repos.
 4. Set a short expiry (30–90 days) and put the token in `.env.local` as
    `GITHUB_TOKEN`. Never commit it.
 
@@ -149,6 +170,27 @@ Try breaking it: change `"number":12` in the payload *after* signing, or
 sign with the wrong secret — you should get `401 invalid signature`. Send
 `X-GitHub-Event: ping` with a valid signature and you should get `200`
 with `"accepted":false`.
+
+### End-to-end with a real PR (Phase 4)
+
+GitHub needs a public URL to deliver webhooks to, so for local testing
+expose your dev server with a tunnel (e.g. `ngrok http 3000` or
+Cloudflare Tunnel), or deploy a preview (Phase 6 does this properly on
+Vercel). Then:
+
+1. In the target repo: Settings → Webhooks → Add webhook. Payload URL =
+   `<your-public-url>/api/webhook`, content type `application/json`,
+   secret = your `GITHUB_WEBHOOK_SECRET`, events = **Pull requests**
+   only.
+2. Make sure `.env.local` has `GITHUB_TOKEN` with **Pull requests: Read
+   and write** on that repo, plus `LLM_API_KEY` for a real AI review
+   (without it you get the labelled heuristic fallback — still posted).
+3. Open a test PR. Within seconds the bot's review comment should
+   appear. Push another commit: the **same comment updates** with an
+   "Updated for commit …" footer instead of a second comment appearing.
+   Redeliver the webhook from Settings → Webhooks → Recent deliveries:
+   the response shows `comment.action: "skipped"` and nothing changes
+   on the PR. That is idempotency working.
 
 ## Stack
 
