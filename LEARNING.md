@@ -506,3 +506,64 @@ them. Modelling rule: normalise what you query, blob what you display.
 3. A recruiter opens your deployed dashboard before you've connected a
    database. What do they see, why is that the honest design, and what
    changes the moment `DATABASE_URL` is set?
+
+## Phase 6: polish — making the work legible
+
+Phase 6 added almost no features (just `/api/health`). Its lesson is
+different: **code nobody can evaluate might as well not exist.** A
+recruiter gives a repo about a minute. The README now leads with what
+the bot does, a sample review, and a Mermaid architecture diagram, then
+the three design decisions worth asking about (idempotency, prompt
+injection, structured output + fallback). CI (typecheck, lint, test,
+build on Node 20 and 22) proves the claims on every push instead of
+asking anyone to trust them. The health endpoint reports which
+integrations are configured as **booleans only** — a public endpoint
+must never leak secret values, lengths, or prefixes.
+
+Honesty is part of polish: the README status line says built + tested,
+not yet deployed, demo data labelled. Inflated claims collapse in the
+first interview question; accurate ones invite the good questions.
+
+### Full-project recap: phase → concept → interview line
+
+| Phase | Concept | Interview line |
+|---|---|---|
+| 1. Webhook | HMAC verification, raw body, status codes | "I verify the signature over the exact raw bytes with a constant-time compare, before trusting anything in the payload." |
+| 2. Diff fetching | Pagination, noise skipping, budgets, rate limits | "Lockfiles and binaries are skipped with recorded reasons, and character budgets cap LLM cost before the model ever sees the diff." |
+| 3. AI review | Structured output, Zod contract, prompt injection, fallback | "Free text from an LLM is not an API — the model returns schema-validated JSON, and the diff is treated as hostile input." |
+| 4. Comment | At-least-once delivery, marker pattern, update-in-place | "GitHub delivers webhooks at least once, so the comment carries a hidden marker keyed by head SHA: skip, update, or create." |
+| 5. Database | Unique constraints, upserts, graceful degradation | "The unique constraint on (repo, PR, head SHA) is the idempotency guarantee; the early check just saves the LLM call." |
+| 6. Polish | CI, health endpoint, honest docs | "CI verifies typecheck/lint/test/build on every push, and the README states plainly what's built vs not yet deployed." |
+
+### Self-test checklist (before interviews)
+
+Answer each out loud, in under a minute, without looking:
+
+- [ ] Trace a PR-opened event end to end, naming every component.
+- [ ] Explain HMAC verification: what is signed, with what, and why
+      `timingSafeEqual` and the raw body matter.
+- [ ] Explain at-least-once delivery and both idempotency layers,
+      including what still works if the database is wiped.
+- [ ] Give an example prompt-injection payload in a diff and name the
+      four defences.
+- [ ] Explain why structured output + Zod beats free text, and what
+      happens on invalid output (repair once, then fallback).
+- [ ] Explain the heuristic fallback: when it runs, what it checks,
+      and how it's labelled.
+- [ ] Explain check-then-insert vs unique constraint + upsert, with
+      the two-simultaneous-webhooks race.
+- [ ] State the token's exact permissions and the blast radius if it
+      leaks.
+- [ ] Say honestly what's not done yet (public deployment, GitHub App,
+      inline comments, queue) and what you'd build next, in order.
+- [ ] Open the repo fresh and confirm: README accurate, CI green,
+      no secrets in git history, demo data labelled.
+
+### Explain-back questions (final)
+
+1. A recruiter reads only the README's first screen. What do they
+   learn, what proof backs it, and what might they still doubt?
+2. CI passes on Node 20 and 22 but you deploy on a third version.
+   What risk remains, and how would you close it?
+3. `/api/health` says `llm: true` but reviews keep coming back as
+   fallback. Why can both be true, and where do you look next?
